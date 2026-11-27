@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c1a19e76.js";
+            window.path_to_searchindex_js = "searchindex-ec7f43d9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6a3d26a.js"></script>
@@ -3023,12 +3023,21 @@ DEBUG History backfill advanced
 </code></pre>
 <p>The reconciliation bisects the database for the lowest block with a contiguous
 body (~25 reads on mainnet), which is the node’s original snap pivot. A node that
-full-synced from genesis reconciles to <code>0</code> and completes immediately, since it
-already holds all history.</p>
-<p>Note that the reconciliation only runs when backfill is enabled. An upgraded node
-left at <code>--history.chain off</code> keeps the stale <code>earliest_block_number</code>, so the
-<code>earliest</code> block tag still reports genesis even though pre-pivot bodies are
-absent. Enabling backfill (or a fresh snap sync) sets it correctly.</p>
+full-synced from genesis reconciles to <code>0</code>, since it already holds all history.</p>
+<p>The reconciliation also runs with <code>--history.chain off</code>, once the node is synced.
+It corrects a second bound as well: the block from which the transaction index is
+complete, which sits above genesis on a database that was backfilled with
+<code>--history.transactions</code> before that bound was recorded. Since a database does not
+say whether that happened, every database created by an earlier version is
+searched once. The search reads every stored block from the head down, in the
+background, until it finds one that is missing from the index. It therefore takes
+much longer than the bisect above, in proportion to the history the node stores,
+and backfill resumes after it. Its progress is logged every million blocks. It
+keeps no checkpoint: a restart before it completes starts it again from the head.</p>
+<p>Until the reconciliation has run, <code>eth_capabilities</code> reports <code>blocks</code>, <code>tx</code>, <code>logs</code>
+and <code>receipts</code> as disabled on a database created by an earlier version, because
+its bounds may be stale. A node that is never synced, such as one with no
+consensus client, stays in that state.</p>
 <h2 id="how-it-works-1"><a class="header" href="#how-it-works-1">How it works</a></h2>
 <p>Backfill fills in reverse — from the pivot downward toward a floor — one bounded
 batch (64 blocks) at a time. It runs at lower priority than following the chain
@@ -3038,7 +3047,7 @@ catching up first, so backfill never competes with a catch-up for peers.</p>
 <pre class="mermaid">flowchart TD
     spawned([Backfill task spawned]) --&gt; gate{"Initial sync finished?"}
     gate -- no --&gt; wait["Idle 10s"] --&gt; gate
-    gate -- yes --&gt; reconcile["One-time: reconcile frontier to lowest full-data block"]
+    gate -- yes --&gt; reconcile["One-time: reconcile frontier to lowest full-data block, search the stored history for unindexed blocks"]
     reconcile --&gt; floor{"Resolve floor for mode"}
     floor --&gt; done0{"frontier ≤ floor?"}
     done0 -- yes --&gt; complete([Complete])
@@ -3117,6 +3126,10 @@ healthy backfill is quiet between the start and completion messages:</p>
 <tbody>
 <tr><td><code>Historical chain backfill enabled</code></td><td>info</td><td>task starts</td></tr>
 <tr><td><code>Reconciled backfill frontier ...</code></td><td>info</td><td>startup, only if the frontier drifted</td></tr>
+<tr><td><code>Searching the stored history for blocks an earlier backfill left unindexed</code></td><td>info</td><td>the search starts, on a database created by an earlier version</td></tr>
+<tr><td><code>Searching the stored history for unindexed blocks</code></td><td>info</td><td>every million blocks of that search</td></tr>
+<tr><td><code>Recorded the transaction index floor of an earlier backfill</code></td><td>info</td><td>the search found unindexed blocks</td></tr>
+<tr><td><code>Every stored block is in the transaction index</code></td><td>info</td><td>the search found none</td></tr>
 <tr><td><code>History backfill advanced</code></td><td>debug</td><td>each batch</td></tr>
 <tr><td><code>Historical chain backfill complete</code></td><td>info</td><td>frontier reaches the floor</td></tr>
 <tr><td><code>History backfill step failed (will retry)</code></td><td>warn</td><td>a batch failed; it retries</td></tr>
@@ -10403,6 +10416,7 @@ ethrex --network fixtures/genesis/perf-ci.json import  fixtures/blockchain/l2-1k
 <li>The network argument is common to all ethrex commands. It specifies the genesis file, or a public network like hoodi. This is the starting state of the blockchain.</li>
 <li>The import command means that this node will not start rpc endpoints or peer to peer communication. It will just read a file, parse the blocks, execute them, and save the EVM state (accounts info and storage) after each execution.</li>
 <li>The file is an RLP encoded file with a list of blocks.</li>
+<li>The path can also be a directory of such files. Files named by a number (<code>1.rlp</code>, <code>2.rlp</code>, …, <code>10.rlp</code>) are imported in numeric order, then any others by name. Hidden files and subdirectories are ignored. A file that fails to decode or import is skipped and the rest are still applied; the command exits with an error at the end saying how many files failed. A file that fails leaves the head where it was, and the blocks it stored before the failure become canonical when a later file builds on them. A database failure is not skipped: it stops the import at once.</li>
 </ul>
 <h3 id="block-execution"><a class="header" href="#block-execution">Block execution</a></h3>
 <p>The CLI import subcommand executes <code>cmd/ethrex/cli.rs:import_blocks</code>, which can be summarized as:</p>
@@ -11012,6 +11026,23 @@ See <a href="https://steel.ethereum.foundation/docs/execution-specs/running_test
 <p>then run the tests:</p>
 <pre><code class="language-sh">make test-levm
 </code></pre>
+<h3 id="standalone-runners"><a class="header" href="#standalone-runners">Standalone runners</a></h3>
+<p><code>blocktest</code> and <code>enginetest</code> run fixtures from any directory and print one result per fixture, which is how EELS <code>consume direct</code> calls them. From <code>tooling/</code>:</p>
+<pre><code class="language-sh">cargo run --profile release-fast -p ef_tests-runners --bin blocktest -- &lt;path&gt;... [--workers N] [--run REGEX] [--json] [--bal-sequential] [--bal-withhold] [--no-precompile-cache] [--bal-report]
+cargo run --profile release-fast -p ef_tests-runners --bin enginetest -- &lt;path&gt;... [same flags]
+</code></pre>
+<ul>
+<li>Each <code>&lt;path&gt;</code> is a fixture file or a directory searched recursively for <code>.json</code> files; all of them run in one process and print one set of results. <code>-p/--path &lt;path&gt;</code> still works and may repeat. Both runners exit 0 when every fixture ran and passed, 1 when every fixture ran and at least one failed, and 2 when they could not run all of their input: a path that does not exist, or a file or directory that cannot be read, whether named or found under a directory (reported on stderr before any fixture runs), or a fixture file that does not parse (reported on stderr and left out of the results; the other files still run and are reported).</li>
+<li><code>blocktest</code> imports each <code>blockchain_test</code> block through the blockchain ef_tests harness, handing it the fixture’s <code>blockAccessList</code> (or <code>rlp_decoded.blockAccessList</code> for a block expected to be invalid) when the keccak of its RLP, in the order given, equals <code>blockAccessListHash</code>. A list that does not match or does not parse is dropped, as full sync drops a peer’s, and the block runs without it.</li>
+<li><code>enginetest</code> sends each <code>blockchain_test_engine</code> payload and forkchoice update to ethrex’s own <code>engine_newPayloadV&lt;n&gt;</code> and <code>engine_forkchoiceUpdatedV&lt;n&gt;</code> handlers, in process. After the last payload, the chain’s head must be the fixture’s <code>lastblockhash</code>.</li>
+<li>Each <code>blocktest</code> and <code>enginetest</code> result lists the blocks or payloads ethrex rejected in <code>rejections</code>, <code>[]</code> when none: <code>{"index":0,"hash":"0x…","error":"…"}</code>, where <code>index</code> is the position in <code>blocks</code> or <code>engineNewPayloads</code> and <code>error</code> is ethrex’s error as given. A block that does not decode has the decoder’s error and no hash; a payload rejected with a JSON-RPC error has <code>&lt;code&gt;: &lt;message&gt;</code> (plus <code>: &lt;data&gt;</code> when the error has data) and no hash. The runners never compare these errors with the fixture’s expected exception: a fixture passes when what it expects to be rejected is rejected, whatever the reason, and a harness reading the results can check the reasons with EEST’s mapping. <code>enginetest</code> does compare a JSON-RPC error’s code with the payload’s <code>errorCode</code>. <code>ETHREX_ENGINE_STRICT_EXCEPTIONS</code> applies to the cargo engine harness only.</li>
+<li>ethrex’s <code>statetest</code> is <code>ef_tests-statev2 statetest</code> (see <code>tooling/ef_tests/state_v2</code>).</li>
+<li><code>--version</code> prints one line naming the client and the tool, <code>ethrex-blocktest &lt;version&gt;</code>, <code>ethrex-enginetest &lt;version&gt;</code>, or <code>ethrex-statetest &lt;version&gt;</code> for <code>ef_tests-statev2 statetest --version</code>, where the version is the tooling workspace’s; harnesses identify a runner by it.</li>
+<li><code>--bal-sequential</code> runs every block on the sequential executor, like the node’s <code>--no-bal-parallel-exec</code>.</li>
+<li><code>--no-precompile-cache</code> (or <code>ETHREX_NO_PRECOMPILE_CACHE</code>) runs every block without the per-block precompile result cache, like the node flag of the same name.</li>
+<li><code>blocktest --bal-withhold</code> never delivers the fixture’s access list, so every block runs without one and ethrex checks the list it builds against the header, as for a block received without its list.</li>
+<li>With <code>--bal-report</code>, <code>blocktest</code> and <code>enginetest</code> print the executor chosen for each block as one JSON line on stderr, for example <code>{"event":"balExecution","block":1,"hash":"0x…","path":"sequential","reason":"disabled"}</code>. <code>reason</code> is <code>bad-access-list</code> when the runner dropped the block’s delivered list and <code>withheld</code> when <code>--bal-withhold</code> kept back the list the block has, whatever ran the block; a block without a list keeps its own reason under <code>--bal-withhold</code>. Otherwise it is empty for <code>parallel</code>, and for <code>sequential</code> the first condition that ruled parallel out: <code>no-access-list</code>, <code>pre-amsterdam</code>, <code>disabled</code> or <code>no-rayon</code>. A list over the EIP-7928 item cap shows as <code>no-access-list</code>, because the node drops it before the executor. Without the flag these lines are off. stdout carries only the results.</li>
+</ul>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="hive-tests"><a class="header" href="#hive-tests">Hive Tests</a></h1>
 <p>End-to-End tests with Hive. Hive is a system which sends RPC commands to Ethereum clients and validates their responses. You can read more about it <a href="https://github.com/ethereum/hive/blob/master/docs/overview.md">here</a>.</p>
@@ -11020,12 +11051,12 @@ See <a href="https://steel.ethereum.foundation/docs/execution-specs/running_test
 <ol>
 <li><strong><a href="https://github.com/ethereum/hive">ethereum/hive</a></strong> - The main Hive testing framework
 <ul>
-<li>Current commit: <code>0921fb7833e3de180eacdc9f26de6e51dcab0dba</code></li>
+<li>Commit: the <code>hive_version</code> pinned in <code>.github/config/hive/pins.yaml</code></li>
 </ul>
 </li>
 <li><strong><a href="https://github.com/ethereum/execution-specs">ethereum/execution-specs</a></strong> - Test fixtures and vectors (the former <code>ethereum/execution-spec-tests</code> repo is archived)
 <ul>
-<li>Mainnet: <code>tests@v20.0.1</code> (Osaka + BPO1 + BPO2); Amsterdam: <code>tests-glamsterdam-devnet@v8.0.0</code></li>
+<li>Fixtures: the release pinned in <code>tooling/ef_tests/.fixtures_url</code>, which carries every fork through Amsterdam</li>
 </ul>
 </li>
 <li><strong><a href="https://github.com/ethereum/execution-specs">ethereum/execution-specs</a></strong> - Fork specifications
@@ -11197,23 +11228,14 @@ TEST_PATTERN_EELS=".*fork_Paris.*|.*fork_Shanghai.*|.*fork_Cancun.*"     # Multi
 </code></pre>
 <h2 id="repository-configuration"><a class="header" href="#repository-configuration">Repository Configuration</a></h2>
 <p>The project pins specific versions of the three repositories for Amsterdam fork support:</p>
-<h3 id="makefile-configuration"><a class="header" href="#makefile-configuration">Makefile Configuration</a></h3>
-<pre><code class="language-makefile"># ethereum/hive branch
-HIVE_BRANCH ?= master
+<h3 id="pin-file-githubconfighivepinsyaml"><a class="header" href="#pin-file-githubconfighivepinsyaml">Pin file (.github/config/hive/pins.yaml)</a></h3>
+<p>One file holds what the hive runs are pinned to: <code>tag</code>, the EELS simulator image tag of the fixture release; <code>hive_version</code>, the hive commit; and the pins of the two simulators that need their own, rpc-compat and consume-wirex. Each key carries a comment that says why it has the value it has.</p>
+<p>PR CI (<code>pr-main_l1.yaml</code>) and the daily report (<code>daily_hive_report.yaml</code>) both get their hive flags and hive commit from <code>.github/scripts/hive-flags.sh</code>, which reads that file:</p>
+<pre><code class="language-bash">$ .github/scripts/hive-flags.sh --simulation ethereum/eels/consume-enginex
+flags=--sim.parallelism 4 --sim.loglevel 3 --docker.buildoutput --sim.buildarg tag=&lt;tag&gt;
+hive_version=&lt;hive_version&gt;
 </code></pre>
-<h3 id="workflow-configuration-githubworkflowsdaily_hive_reportyaml"><a class="header" href="#workflow-configuration-githubworkflowsdaily_hive_reportyaml">Workflow Configuration (.github/workflows/daily_hive_report.yaml)</a></h3>
-<p>Fixtures come from <a href="https://github.com/ethereum/execution-specs">ethereum/execution-specs</a> (the archived <code>ethereum/execution-spec-tests</code> repo is no longer used). The workflow uses fork-specific fixtures to ensure comprehensive test coverage, pinned via config files under <code>.github/config/hive/</code>:</p>
-<pre><code class="language-yaml"># Amsterdam tests read their pin from .github/config/hive/amsterdam.yaml
-if [[ "$SIM_LIMIT" == *"fork_Amsterdam"* ]]; then
-  FLAGS+=" --sim.buildarg fixtures=$AMSTERDAM_FIXTURES"
-  FLAGS+=" --sim.buildarg branch=$AMSTERDAM_EELS_COMMIT"
-else
-  # Other forks use the mainnet bundle (.github/config/hive/mainnet.yaml),
-  # which includes comprehensive coverage including ported static tests.
-  FLAGS+=" --sim.buildarg fixtures=$MAINNET_FIXTURES"
-  FLAGS+=" --sim.buildarg branch=$MAINNET_EELS_COMMIT"
-fi
-</code></pre>
+<p>The root <code>Makefile</code> reads <code>tag</code> and <code>hive_version</code> from the same file, so <code>make setup-hive</code> checks out the hive commit CI runs and the local <code>run-hive-eels*</code> targets run the image CI runs. With <code>SIMULATION=ethereum/rpc-compat</code> or <code>SIMULATION=ethereum/eels/consume-wirex</code>, <code>make run-hive</code> takes that simulator’s own pins instead, as CI does. Set <code>HIVE_BRANCH</code> to a branch or to another commit, by its full hash, to try a different hive.</p>
 <h3 id="fixtures-url-files"><a class="header" href="#fixtures-url-files">Fixtures URL Files</a></h3>
 <p>Local ef_tests runners (blockchain, state, engine) share one set of fixture URL files under <code>tooling/ef_tests/</code>:</p>
 <ul>
@@ -11223,38 +11245,31 @@ fi
 <p>There is no separate Amsterdam file any more. The mainnet bundle absorbed the <code>tests-glamsterdam-devnet</code> series and ships more Amsterdam fixtures than it did, so overlaying the devnet bundle on top would replace the richer subtrees with poorer ones.</p>
 <p>Contents:</p>
 <pre><code># .fixtures_url
-https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.1/fixtures.tar.gz
+https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.2/fixtures.tar.gz
 </code></pre>
-<p>The CI hive config lives in <code>.github/config/hive/{mainnet,amsterdam}.yaml</code>, each pinning a <code>fixtures</code> URL and an <code>eels_commit</code> (the execution-specs commit used to build the hive consumer).</p>
+<p><code>tag</code> in <code>.github/config/hive/pins.yaml</code> is the EELS simulator image tag of that same fixture release. The images, <code>ghcr.io/ethereum/execution-specs/hive/&lt;simulator&gt;:&lt;tag&gt;</code>, are published by execution-specs and carry that release’s fixtures and framework, so hive pulls them instead of building the simulator from source; release tags such as <code>v21.0.1</code> are immutable.</p>
 <h2 id="updating-repository-versions"><a class="header" href="#updating-repository-versions">Updating Repository Versions</a></h2>
-<p>To update to a different fork or newer versions:</p>
 <ol>
 <li>
-<p><strong>Update Hive commit</strong> in <code>Makefile</code>:</p>
-<pre><code class="language-makefile">HIVE_BRANCH ?= &lt;new-commit-hash&gt;
+<p><strong>Fixture release.</strong> Run the bump script, which moves <code>tooling/ef_tests/.fixtures_url</code>, <code>tag</code> in the pin file and the documents that name the release, after checking that the release has a fixture bundle and that execution-specs has published the image of every simulator we run for it:</p>
+<pre><code class="language-bash">.github/scripts/bump-fixtures.sh v&lt;version&gt; --zkevm v&lt;zkevm version&gt;
 </code></pre>
+<p>A zkEVM bundle is filled from one <code>tests@</code> release, so a new base needs <code>--zkevm</code> with a zkEVM release filled from it, and the script refuses the bump without one, before it edits anything. To move only the zkEVM bundle, leave the base out:</p>
+<pre><code class="language-bash">.github/scripts/bump-fixtures.sh --zkevm v&lt;zkevm version&gt;
+</code></pre>
+<p>consume-wirex does not move with the bump: it keeps the image in <code>consume_wirex_tag</code>, with the fixtures that image was built from, until that pin is moved by hand. It runs in PR CI on that image, so once the client follows a release that changed what a test expects, the <code>consume-wirex</code> jobs fail on those tests until the pin is moved to an image built from the new fixtures.</p>
+<p><code>make check-fixture-pins</code> fails when these places name different releases. It runs in PR CI.</p>
 </li>
 <li>
-<p><strong>Update the hive fixture versions</strong> in <code>.github/config/hive/</code>:</p>
-<p>For mainnet forks, edit <code>.github/config/hive/mainnet.yaml</code>:</p>
-<pre><code class="language-yaml">fixtures: https://github.com/ethereum/execution-specs/releases/download/tests%40&lt;version&gt;/fixtures.tar.gz
-eels_commit: &lt;execution-specs-commit&gt;
-</code></pre>
-<p>Edit <code>.github/config/hive/amsterdam.yaml</code> the same way. It takes the same <code>tests@</code> bundle as mainnet, kept on its own file because the Amsterdam sims may need to run against a different release while a fork is in flight. The local <code>run-hive-eels-amsterdam</code> and <code>run-hive-build-block</code> targets read this file too, so a bump here reaches both CI and local runs.</p>
+<p><strong>Hive commit.</strong> Edit <code>hive_version</code> in <code>.github/config/hive/pins.yaml</code>. CI and <code>make setup-hive</code> both follow it.</p>
 </li>
 <li>
-<p><strong>Update fixtures URL files</strong> shared by the local runners (blockchain / state / engine):</p>
-<pre><code class="language-bash"># Mainnet fixtures (Amsterdam included)
-echo "https://github.com/ethereum/execution-specs/releases/download/tests%40&lt;version&gt;/fixtures.tar.gz" &gt; tooling/ef_tests/.fixtures_url
-# zkEVM (EIP-8025 stateless) fixtures, which share the mainnet release numbering
-echo "https://github.com/ethereum/execution-specs/releases/download/tests-zkevm%40&lt;version&gt;/fixtures_zkevm.tar.gz" &gt; tooling/ef_tests/.fixtures_url_zkevm
-</code></pre>
-</li>
-<li>
-<p><strong>Update fork references</strong> in code if switching to a different fork:</p>
+<p><strong>New forks.</strong> If the release adds forks or networks:</p>
 <ul>
-<li><code>.github/workflows/daily_hive_report.yaml</code> - Test names and patterns</li>
-<li><code>tooling/hive_report/src/main.rs</code> - Fork ranking and result processing</li>
+<li><code>tooling/ef_tests/blockchain/fork.rs</code> and <code>tooling/ef_tests/engine/src/fixture.rs</code> - the ef-test runners’ fork definitions</li>
+<li><code>.github/workflows/daily_hive_report.yaml</code> - the fork each daily job’s limit selects</li>
+<li><code>.github/workflows/pr-main_l1.yaml</code> - the <code>fork</code> list of the <code>consume-enginex</code> and <code>consume-wirex</code> jobs, one job per fork and two for Amsterdam: a fork that is not in it does not run in PR CI</li>
+<li><code>tooling/hive_report/src/main.rs</code> - <code>FORK_ORDER</code>, the order the report lists forks in</li>
 </ul>
 </li>
 </ol>
@@ -14189,7 +14204,7 @@ Block building options:
           Block extra data message.
           
           [env: ETHREX_BUILDER_EXTRA_DATA=]
-          [default: "ethrex 30.0.1"]
+          [default: "ethrex 32.0.0"]
 
       --builder.gas-limit &lt;GAS_LIMIT&gt;
           Target block gas limit.
@@ -14435,7 +14450,7 @@ Block building options:
           Block extra data message.
 
           [env: ETHREX_BUILDER_EXTRA_DATA=]
-          [default: "ethrex 30.0.1"]
+          [default: "ethrex 32.0.0"]
 
       --builder.gas-limit &lt;GAS_LIMIT&gt;
           Target block gas limit.
@@ -14830,10 +14845,10 @@ git push origin &lt;release_version&gt;
 <li><input disabled="" type="checkbox"> Launch multisync on <code>ethrex-multisync-main</code></li>
 <li><input disabled="" type="checkbox"> Upgrade an L2 created with the previous version, with and without downtime, and run the integration tests, on the GPU server (<code>l2-gpu</code>) with the SP1 prover</li>
 <li><input disabled="" type="checkbox"> Run the L2 integration tests with a SP1 prover on the GPU server (<code>l2-gpu</code>)</li>
-<li><input disabled="" type="checkbox"> Run the multiprover test: SP1 prover on the GPU server (<code>l2-gpu</code>), TDX prover and the rest of the stack on <code>ethrex-tdx-baremetal</code></li>
 </ul>
 <p>The commands for each target follow. The host roster changes between releases — fill in the ones you run and leave the placeholders for the rest. Replace <code>vX.Y.Z-rc.W</code> / <code>release/vX.Y.Z</code> with the version under test.</p>
 <h4 id="ethrex-ethdocker-mainnet"><a class="header" href="#ethrex-ethdocker-mainnet"><code>ethrex-ethdocker-mainnet</code></a></h4>
+<p>The consensus client is ethlambda, through eth-docker’s own <code>ethlambda-cl-only.yml</code> (<code>CORE_FILES=ethrex.yml:ethlambda-cl-only.yml</code> in <code>.env</code>, image pinned by <code>ETHLAMBDA_DOCKER_TAG</code>). <code>./ethd update</code> and <code>./ethd up</code> handle it like any other eth-docker client, so upgrading ethrex only takes the release tag below.</p>
 <pre><code class="language-bash">ssh admin@ethrex-ethdocker-mainnet
 cd eth-docker/
 # In .env, set the release tag on this line:
@@ -14890,15 +14905,6 @@ the other, not concurrently.</p>
 <p>This one deploys the new version from scratch; the upgrade test above covers the
 path from the previous release. Keep both: a release can deploy cleanly and still
 fail to upgrade, and the reverse.</p>
-<h4 id="multiprover-test-sp1-gpu--tdx-1"><a class="header" href="#multiprover-test-sp1-gpu--tdx-1">Multiprover test (SP1 GPU + TDX)</a></h4>
-<p>See <a href="#multiprover-test-sp1-gpu--tdx">Multiprover test</a> for the full procedure. It runs across two hosts: the SP1 prover on <code>l2-gpu</code>, and the L1, deploy, sequencer and TDX prover VM on <code>ethrex-tdx-baremetal</code>, with the SP1 prover reaching the proof coordinator over the tailnet.</p>
-<p>The single-prover checks above each exercise one prover against an <code>OnChainProposer</code> that requires only that one. This is the only check where a batch must satisfy <strong>two</strong> provers before <code>lastVerifiedBatch</code> moves, which is the configuration a production rollup runs.</p>
-<p>Confirm on-chain that the deployment really requires both, rather than trusting the deploy flags — a batch verifying under a single-prover deployment would prove nothing:</p>
-<pre><code class="language-bash">rex call "$ETHREX_COMMITTER_ON_CHAIN_PROPOSER_ADDRESS" 'REQUIRE_SP1_PROOF()' "$L1_RPC"   # 0x..01
-rex call "$ETHREX_COMMITTER_ON_CHAIN_PROPOSER_ADDRESS" 'REQUIRE_TDX_PROOF()' "$L1_RPC"   # 0x..01
-</code></pre>
-<p>The check passes when <code>lastVerifiedBatch</code> advances past zero with both flags set.</p>
-<p>Run it with <code>ETHREX_TDX_DEV_MODE=false</code>, so the TDX quote is verified on chain by <code>verifyAndAttestOnChain</code> rather than trusted. That is the point of running on TDX hardware, and it is what CI cannot do — CI uses dev mode, where registration skips verification entirely. It needs two extra steps the runbook covers: pinning the verifier’s expected measurements to the image being released, and loading this platform’s TCB collateral, since the tool <code>ethrex</code> normally shells out to cannot serve a dev chain.</p>
 <h3 id="publish"><a class="header" href="#publish">Publish</a></h3>
 <p>Once the pre-release is created and you want to publish the release, go to the <a href="https://github.com/lambdaclass/ethrex/releases">release page</a> and follow the next steps:</p>
 <ol>
